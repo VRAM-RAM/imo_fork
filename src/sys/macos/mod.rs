@@ -1,7 +1,17 @@
 pub mod breakpoint;
 pub mod error;
+
 pub mod syscalls;
 
+// Unwind
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub mod epilogue;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub mod instruction_analysis;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub mod prologue;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+pub mod unwind_rules;
 #[cfg(target_arch = "aarch64")]
 pub use mach2::thread_status::ARM_THREAD_STATE64 as THREAD_STATE64;
 #[cfg(target_arch = "x86_64")]

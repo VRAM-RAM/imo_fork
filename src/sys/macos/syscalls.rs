@@ -149,11 +149,6 @@ pub fn kill_session(port: ProcessHandle) -> Result<(), MacOSError> {
 
 pub fn peek_data(port: ProcessHandle, address: u64) -> Result<i64, MacOSError> {
     let raw_bytes = read_bytes(port, address as usize, 8)?;
-
-    if raw_bytes.len() != 8 {
-        todo!()
-    }
-
     let bytes: [u8; 8] = raw_bytes.try_into().unwrap();
     let data = i64::from_le_bytes(bytes);
 

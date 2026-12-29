@@ -1,10 +1,9 @@
 pub mod breakpoint;
 pub mod error;
 pub mod execution;
+mod get_return_address;
 pub mod types;
 pub mod variable;
-
-use gimli::UnwindSection;
 use rustc_hash::FxHashMap;
 use std::path::Path;
 
@@ -72,6 +71,14 @@ pub struct DebugSession {
 
     #[cfg(target_os = "macos")]
     pub unwind_info: Option<macho_unwind_info::UnwindInfo<'static>>,
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    /// __text / .text
+    pub text_bytes: Vec<u8>,
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    /// section.address() in the file's vaddr space
+    pub text_svma: u64,
 }
 
 impl DebugSession {
@@ -98,6 +105,12 @@ impl DebugSession {
 
             #[cfg(target_os = "macos")]
             unwind_info: None,
+
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            text_bytes: Vec::new(),
+
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            text_svma: 0,
         }
     }
 
@@ -120,6 +133,15 @@ impl DebugSession {
             let file = std::fs::File::open(&binary_path)?;
             let mmap = unsafe { memmap2::Mmap::map(&file)? };
             let object = object::File::parse(&*mmap)?;
+
+            #[cfg(target_arch = "aarch64")]
+            {
+                let text = object
+                    .section_by_name_bytes(b"__text")
+                    .ok_or(CacheSetupError::AddressRange)?;
+                session.text_bytes = text.data()?.to_vec();
+                session.text_svma = text.address();
+            }
 
             let unwind_info = object.section_by_name_bytes(b"__unwind_info").unwrap();
             let data = unwind_info.data().unwrap().to_vec();
@@ -251,6 +273,21 @@ impl DebugSession {
             .get_unwind_table_with_endian(self.metadata.endian)
     }
 
+    /// Return the executable's text bytes and the offset of `current_pc` within them.
+    /// The returned slice starts at the beginning of the text section; `offset` is the
+    /// byte offset of the PC inside that slice.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn text_bytes_at(&self, current_pc: u64) -> Option<(&[u8], usize)> {
+        let offset = current_pc.checked_sub(self.text_svma)?;
+        let offset = usize::try_from(offset).ok()?;
+
+        if offset >= self.text_bytes.len() {
+            return None;
+        }
+
+        Some((&self.text_bytes, offset))
+    }
+
     /// Get the register value based on each architecture
     pub fn get_register_value(
         &self,
@@ -267,6 +304,16 @@ impl DebugSession {
 
             Abi::MacOSAAPCS64 => match register.0 {
                 29 => Some(virtual_registers.base_pointer),
+                30 => {
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    {
+                        Some(virtual_registers.link_register)
+                    }
+                    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                    {
+                        None
+                    }
+                }
                 31 => Some(virtual_registers.stack_pointer),
                 32 => Some(virtual_registers.instruction_pointer),
                 other => unimplemented!("Not implemented for {}", other),
@@ -281,6 +328,7 @@ impl DebugSession {
         let mut stack_frames = Vec::new();
         let mut virtual_registers = self.virtual_registers()?;
         let mut should_break = false;
+        let mut is_first_frame = true;
 
         loop {
             let instruction_pointer = virtual_registers.instruction_pointer;
@@ -342,7 +390,8 @@ impl DebugSession {
                 }
             }
 
-            let return_address = self.get_return_address(&mut virtual_registers);
+            let return_address = self.get_return_address(&mut virtual_registers, is_first_frame);
+            is_first_frame = false;
 
             if return_address.is_none() {
                 break;
@@ -358,193 +407,10 @@ impl DebugSession {
         self.interner.get_str(*id)
     }
 
-    /// Get return address based on the provided register values
-    /// Also updates the register values so it does not go out of state
-    pub fn get_return_address(&self, regs: &mut VirtualRegisters) -> Option<u64> {
-        let current_pc = regs.current_pc(self.base_address);
-
-        #[cfg(target_os = "macos")]
-        {
-            #[cfg(target_arch = "x86_64")]
-            {
-                use macho_unwind_info::opcodes::OpcodeX86_64;
-
-                match &self.unwind_info {
-                    Some(info) => {
-                        if let Ok(Some(func)) = info.lookup(current_pc as u32) {
-                            // TODO: Support other OS
-                            match OpcodeX86_64::parse(func.opcode) {
-                                OpcodeX86_64::FrameBased {
-                                    stack_offset_in_bytes,
-                                    saved_regs,
-                                } => {
-                                    let read_address = |process_handle: u32, addr: u64| {
-                                        syscalls::peek_data(process_handle, addr)
-                                            .map(|val| val as u64)
-                                            .unwrap()
-                                    };
-
-                                    // Read the current instruction the being executed
-                                    // RIP points to the next instuction so rip - 1 is needed to get
-                                    // current instuction
-                                    let instruction = read_address(
-                                        self.process_handle,
-                                        regs.instruction_pointer - 1,
-                                    );
-                                    let bytes: [u8; 8] = instruction.to_le_bytes();
-
-                                    // Inspect to see if the program is currently within a function
-                                    // prologue
-                                    match (bytes[0], bytes[1], bytes[2], bytes[3]) {
-                                        // The pushq instruction has not run yet. The stack pointer
-                                        // points to the return address
-                                        (0x00, 0x55, 0x48, 0x89) | (0x90, 0x55, 0x48, 0x89) => {
-                                            regs.instruction_pointer = read_address(
-                                                self.process_handle,
-                                                regs.stack_pointer,
-                                            );
-                                        }
-                                        // The return address has been allocated but the base
-                                        // pointer has not been set up
-                                        // Read the stack pointer from the address it was allocated
-                                        // to
-                                        //
-                                        // Corresponds to
-                                        //      push rbp
-                                        //      mov rbp, rsp
-                                        (0x55, 0x48, 0x89, 0xE5) => {
-                                            regs.instruction_pointer = read_address(
-                                                self.process_handle,
-                                                regs.stack_pointer + 8,
-                                            );
-                                        }
-                                        // Not within the prologue. Normal execution
-                                        _ => {
-                                            let cfa = regs.base_pointer + 16;
-                                            let return_address = regs.base_pointer + 8;
-                                            let base_pointer = regs.base_pointer;
-
-                                            regs.stack_pointer = cfa;
-                                            regs.instruction_pointer =
-                                                read_address(self.process_handle, return_address);
-                                            regs.base_pointer =
-                                                read_address(self.process_handle, base_pointer);
-                                        }
-                                    }
-
-                                    return Some(regs.instruction_pointer);
-                                }
-                                // DWARF falls back to the cached __eh_frame section
-                                OpcodeX86_64::Dwarf { .. } => {}
-                                _ => todo!(),
-                            }
-                        }
-                    }
-                    None => unreachable!(),
-                }
-            }
-
-            #[cfg(target_arch = "aarch64")]
-            {
-                use macho_unwind_info::opcodes::OpcodeArm64;
-
-                match &self.unwind_info {
-                    Some(info) => {
-                        if let Ok(Some(func)) = info.lookup(current_pc as u32) {
-                            match OpcodeArm64::parse(func.opcode) {
-                                OpcodeArm64::FrameBased { .. } => {
-                                    let read_address = |process_handle: u32, addr: u64| {
-                                        syscalls::peek_data(process_handle, addr)
-                                            .map(|val| val as u64)
-                                            .unwrap()
-                                    };
-
-                                    // TODO: Handle the case where it might be in function prologue
-                                    let cfa = regs.base_pointer + 16;
-                                    let return_address = regs.base_pointer + 8;
-                                    let base_pointer = regs.base_pointer;
-
-                                    regs.stack_pointer = cfa;
-                                    regs.instruction_pointer =
-                                        read_address(self.process_handle, return_address);
-                                    regs.base_pointer =
-                                        read_address(self.process_handle, base_pointer);
-                                }
-                                OpcodeArm64::Dwarf { .. } => {}
-                                _ => todo!(),
-                            }
-                        }
-                    }
-                    None => unreachable!(),
-                }
-            }
-        }
-
-        let eh_frame = self.get_unwind_table();
-        let base_addresses = &self.metadata.base_addresses;
-
-        if let Ok(fde) =
-            eh_frame.fde_for_address(base_addresses, current_pc, |sections, bases, offset| {
-                sections.cie_from_offset(bases, offset)
-            })
-        {
-            let mut ctx = gimli::UnwindContext::new();
-            let mut table = fde.rows(&eh_frame, base_addresses, &mut ctx).ok()?;
-
-            let ra_register = fde.cie().return_address_register();
-            while let Some(row) = table.next_row().ok()? {
-                let cfa_address = match row.cfa() {
-                    gimli::CfaRule::RegisterAndOffset { register, offset } => {
-                        let reg_value = self.get_register_value(*register, &regs)?;
-                        (reg_value as i64 + offset) as u64
-                    }
-                    gimli::CfaRule::Expression(_) => todo!(),
-                };
-
-                if row.contains(current_pc) {
-                    regs.stack_pointer = cfa_address;
-
-                    #[cfg(target_os = "macos")]
-                    {
-                        let base_pointer = cfa_address - 16;
-                        regs.base_pointer = syscalls::peek_data(self.process_handle, base_pointer)
-                            .map(|bp| bp as u64)
-                            .ok()?;
-                    }
-
-                    if let Some(ra_rule) = row.register(ra_register) {
-                        let return_address = match ra_rule {
-                            gimli::RegisterRule::Offset(offset) => {
-                                let ra_storage_address = (cfa_address as i64 + offset) as u64;
-
-                                let return_address =
-                                    syscalls::peek_data(self.process_handle, ra_storage_address)
-                                        .ok()? as u64;
-                                Some(return_address)
-                            }
-                            gimli::RegisterRule::Register(saved_reg) => {
-                                let return_address = self.get_register_value(saved_reg, &regs)?;
-                                Some(return_address)
-                            }
-                            _ => todo!(),
-                        };
-
-                        if let Some(addr) = return_address {
-                            regs.instruction_pointer = addr;
-                        }
-
-                        return return_address;
-                    }
-                }
-            }
-        }
-
-        None
-    }
-
     /// Convert register_viewer to a lighter virtual_register
     pub fn virtual_registers(&self) -> Result<VirtualRegisters, SystemError> {
         let full_regs = self.get_regs()?;
+
         Ok(full_regs.into())
     }
 

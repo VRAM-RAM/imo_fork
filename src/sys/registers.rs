@@ -6,6 +6,8 @@ pub struct VirtualRegisters {
     pub stack_pointer: u64,
     pub base_pointer: u64,
     pub instruction_pointer: u64,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub link_register: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -25,6 +27,8 @@ impl Into<VirtualRegisters> for RegisterViewer {
             stack_pointer: self.stack_pointer(),
             base_pointer: self.base_pointer(),
             instruction_pointer: self.instruction_pointer(),
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            link_register: self.link_register(),
         }
     }
 }
@@ -81,11 +85,17 @@ impl RegisterViewer {
     pub fn stack_pointer(&self) -> u64 {
         self.regs.__sp
     }
+
     pub fn instruction_pointer(&self) -> u64 {
         self.regs.__pc
     }
+
     pub fn base_pointer(&self) -> u64 {
         self.regs.__fp
+    }
+
+    pub fn link_register(&self) -> u64 {
+        self.regs.__lr
     }
 }
 

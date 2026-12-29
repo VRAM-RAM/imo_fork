@@ -12,12 +12,14 @@ use crate::sys::{
 use crate::sys::macos::TRAP_FLAG;
 
 #[cfg(target_arch = "aarch64")]
-use crate::sys::macos::{ARM_DEBUG_STATE64, ARM_DEBUG_STATE64_COUNT, ArmDebugState64};
+use crate::sys::macos::{ARM_DEBUG_STATE64, ArmDebugState64};
 
 use mach2::mach_types::thread_port_t;
 use mach2::message::mach_msg_type_number_t;
+
 #[cfg(target_arch = "aarch64")]
 use mach2::thread_act::{thread_get_state, thread_set_state};
+
 use mach2::thread_status::thread_state_t;
 use mach2::{kern_return, kern_return::kern_return_t, traps};
 use rustyline::DefaultEditor;
@@ -531,6 +533,7 @@ pub fn debug(rl: &mut DefaultEditor, binary_path: &str) -> Result<(), DebuggerEr
                                             // In that case get the return address and continue there
                                             let Some(return_address) = session.get_return_address(
                                                 &mut session.virtual_registers()?,
+                                                true,
                                             ) else {
                                                 session.single_step()?;
                                                 continue;
@@ -619,6 +622,7 @@ pub fn debug(rl: &mut DefaultEditor, binary_path: &str) -> Result<(), DebuggerEr
                                         } else {
                                             let Some(return_address) = session.get_return_address(
                                                 &mut session.virtual_registers()?,
+                                                true,
                                             ) else {
                                                 session.single_step()?;
                                                 continue;
